@@ -3,18 +3,22 @@
 # Checks: /api/stats answers; a METAR (only reachable through the cache) answers; a deliberate miss is fetched and answered.
 # A readable error from the cache itself on the miss (the service was slow or refused) is a warning, not a failure:
 # that's the service, not the cache. A Spacefast error (e.g. zero_js_execution_failed), no CORS header or no answer is a failure.
+# Services (25 Nov, Chad: "if the service is already marked as down, don't email again", "email when it recovers"): the cache's /api/status says which are
+# down. state/down.txt keeps the ones already emailed about: a service newly down fails the run once (an email), one that's back fails it once too (GitHub
+# only emails about failed runs: that run's message says "recovered"), and one still down only warns. The file is committed when it changes.
 name: cache health
 on:
   schedule:
     - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write  # state/down.txt
 jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
+      - uses: actions/checkout@v4
       - name: Check wxtop-cache
         shell: bash
         run: |
@@ -38,7 +42,9 @@ jobs:
 
           ask metar "$C/api/c?u=$(enc 'https://aviationweather.gov/api/data/metar?format=json&ids=KJFK')"
           X=$(grep -i '^x-cache:' <<<"$H" | cut -d' ' -f2)
+          DN=$(grep -i '^x-wxtop-down:' <<<"$H" | cut -d' ' -f2)
           if [ "$S" = 200 ] && cors && grep -q 'KJFK' /tmp/b; then line "✅ METAR (KJFK): 200 · $X"
+          elif [ -n "$DN" ] && cors; then line "⚠️ METAR (KJFK): the cache says $DN is down (see services below)"; warn=1
           else line "❌ METAR (KJFK): HTTP $S · ${B:0:200}"; bad=1; fi
 
           # a miss: air quality at a point that changes every run (2 decimals, as the page asks)
@@ -55,4 +61,30 @@ jobs:
 
           { echo "### wxtop-cache"; echo; echo "$out"; } >>"$GITHUB_STEP_SUMMARY"
           if [ $bad = 1 ]; then echo "::error::wxtop-cache is unhealthy"; exit 1; fi
-          if [ $warn = 1 ]; then echo "::warning::a service was slow, the cache answered"; fi
+          if [ $warn = 1 ]; then echo "::warning::a service was slow or down, the cache answered"; fi
+      - name: Services down or back
+        shell: bash
+        run: |
+          set +e
+          S=$(curl -sS -m 20 -o /tmp/st -w '%{http_code}' https://wxtop-cache.space.fast/api/status || echo 000)
+          if [ "$S" != 200 ]; then echo "::warning::the cache's /api/status didn't answer (HTTP $S): services not checked"; exit 0; fi
+          mkdir -p state; touch state/down.txt
+          python3 - <<'PY'
+          import json, os
+          st = json.load(open('/tmp/st')); s = st.get('s', {})
+          now = set(st.get('down', [])); told = set(l.strip() for l in open('state/down.txt') if l.strip())
+          new, back, still = sorted(now - told), sorted(told - now), sorted(now & told)
+          desc = lambda h: f"{h} (since {(s.get(h, {}).get('since') or '?')[:16].replace('T', ' ')} UTC, said {s.get(h, {}).get('said') or '?'}, {s.get(h, {}).get('failing', '?')} failures in a row)"
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write('### Services\n\n' + ('\n'.join([f'🔴 down: {desc(h)}' for h in new] + [f'🟢 back: {h}' for h in back] + [f'🟠 still down (already emailed): {desc(h)}' for h in still]) or '✅ none down') + '\n')
+          for h in new: print(f"::error title=Down {h}::{desc(h)}. wxtop skips it until it's back; one email when it recovers.")
+          for h in back: print(f"::error title=Recovered {h}::{h} is answering wxtop-cache again (this run is marked failed only so GitHub sends the email).")
+          for h in still: print(f"::warning title=Still down {h}::{desc(h)} (already emailed)")
+          open('state/down.txt', 'w').write(''.join(h + '\n' for h in sorted(now)))
+          open('/tmp/changed', 'w').write('1' if (new or back) else '')
+          PY
+          if [ -s /tmp/changed ]; then
+            git config user.name "wxtop-health"; git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add state/down.txt && git commit -qm "services down: $(tr '\n' ' ' <state/down.txt)" && git push -q
+            exit 1
+          fi

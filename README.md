@@ -12,6 +12,10 @@ It's a public repository so the minutes are free; the code it checks lives in th
   A failing check is tried again after 20 s; a second failure fails the run, and GitHub emails whoever last changed the schedule.
   A readable error from the cache itself on the miss (the service was slow or refused) is a warning, not a failure.
   Each run's summary page lists every check and the cache version that answered.
+  4. Services: the cache's `/api/status` says which services are down (3 failures in a row; wxtop skips them until they're back).
+     `state/down.txt` keeps the ones already emailed about, so each outage sends two emails: one when the service goes down, one when it
+     recovers (that run is marked failed only because GitHub emails about failed runs; its message says "Recovered"). Still down: a warning, no email.
+     A METAR check that fails because the cache says aviationweather.gov is down is left to this step too.
 - **keepalive.yml**, monthly: GitHub switches off scheduled workflows in a public repository after 60 days without activity;
   this switches the health check back on.
 
