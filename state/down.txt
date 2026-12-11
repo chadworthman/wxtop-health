@@ -1,1 +1,1 @@
-archive-api.open-meteo.com
+www.gdacs.org
